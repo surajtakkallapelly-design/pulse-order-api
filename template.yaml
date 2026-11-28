@@ -1,0 +1,165 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: PulseOrder API v2 - Loosely Coupled, Idempotent Serverless Architecture (Post-WA Review)
+
+Globals:
+  Function:
+    Runtime: python3.12
+    MemorySize: 256
+    Tracing: Active
+
+Resources:
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: pulse-orders-v2
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+        - AttributeName: customer_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: customer_id-created_at-index
+          KeySchema:
+            - AttributeName: customer_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  OrdersDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: pulse-orders-dlq
+      MessageRetentionPeriod: 1209600 # 14 days
+      SqsManagedSseEnabled: true
+
+  OrdersQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: pulse-orders-queue
+      VisibilityTimeout: 30
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrdersDLQ.Arn
+        maxReceiveCount: 3
+
+  DlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: pulse-orders-dlq-not-empty
+      AlarmDescription: Alerts when failed order messages land in the Dead-Letter Queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrdersDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+  OrderApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: prod
+
+  OrderIngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: pulse-order-ingest-v2
+      CodeUri: src/
+      Handler: ingest.lambda_handler
+      Timeout: 3
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+          ORDERS_QUEUE_URL: !Ref OrdersQueue
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt OrdersTable.Arn
+                - !Sub "${OrdersTable.Arn}/index/customer_id-created_at-index"
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt OrdersQueue.Arn
+      Events:
+        CreateOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrderApi
+            Path: /orders
+            Method: POST
+        GetOrder:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrderApi
+            Path: /orders/{order_id}
+            Method: GET
+        ListOrders:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref OrderApi
+            Path: /orders
+            Method: GET
+
+  OrderWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: pulse-order-worker-v2
+      CodeUri: src/
+      Handler: worker.lambda_handler
+      Timeout: 10
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+          DOWNSTREAM_LATENCY_MS: "350"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt OrdersQueue.Arn
+      Events:
+        OrdersQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrdersQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API endpoint URL
+    Value: !Sub "https://${OrderApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  OrdersQueueUrl:
+    Description: SQS Queue URL for async order processing
+    Value: !Ref OrdersQueue
+  OrdersDlqUrl:
+    Description: Dead-Letter Queue URL for failed orders
+    Value: !Ref OrdersDLQ
